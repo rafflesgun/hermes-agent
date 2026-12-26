@@ -13,7 +13,7 @@ import { markRoomLead } from './canonical-group-lead'
 import { useCanonicalGroupMemberEditor } from './canonical-group-member-editor'
 import { publishGroupOverview, unpublishGroupOverview } from './canonical-group-overview'
 import { peerRenewalBeforeSend, usePeerRenewal } from './canonical-group-peer-join'
-import { canonicalGroupKey, endCanonicalGroup, registerCanonicalGroup } from './canonical-group-registry'
+import { $roomMenuAction, canonicalGroupKey, endCanonicalGroup, refreshGatewayGroupRooms, registerCanonicalGroup } from './canonical-group-registry'
 import { CanonicalGroupRoomSettingsDialog } from './canonical-group-room-settings'
 import { attemptCanonicalGroupSend, prepareCanonicalGroupSend, readCanonicalGroupSend, replaceCanonicalGroupSend, retireCanonicalGroupSend, withdrawCanonicalGroupSend } from './canonical-group-send'
 import type { PreparedCanonicalGroupSend } from './canonical-group-send'
@@ -23,6 +23,7 @@ import { focusComposerEnd, GroupMentionInput } from './group-chat-parts'
 import { RoomBotAvatar } from './group-room-avatar'
 import type { MemberStatus } from './group-room-status'
 import { fill, ROOM_COMPOSER_INPUT_CLASS, RoomComposer, RoomReplyChip } from './group-room-ui'
+import { useRoomComposerClaim } from './room-composer-claim'
 import { useRoomEscapeStop } from './room-escape-stop'
 import { retainRouteSocket } from './route-lease'
 
@@ -221,6 +222,24 @@ export function CanonicalGroupWorkspace({ binding, visible = true, onBack, onRep
   return <CanonicalRoomView binding={binding} key={JSON.stringify([binding.connectionId, binding.profile, binding.roomId])} onBack={onBack} onReplaced={onReplaced} paneId={paneId} visible={visible} />
 }
 
+
+/** Above the room's composer: the reply chip and, while the mic is open, the dictation strip. */
+function roomComposerAbove({ dictation, labels, onCancelReply, reply }: {
+  dictation: sdk.SurfaceDictation
+  labels: { cancelReply: string; replyingTo: string }
+  onCancelReply: () => void
+  reply: { name: string; quote: string } | null
+}) {
+  const recording = dictation.status !== 'idle'
+
+  if (!reply && !recording) {return null}
+
+  return <>
+    {reply && <RoomReplyChip cancelLabel={labels.cancelReply} label={fill(labels.replyingTo, { name: reply.name })} onCancel={onCancelReply} quote={reply.quote} />}
+    {recording && <sdk.DictationStrip activity={dictation.activity} cancel={dictation.cancel} onStop={dictation.dictate} onStopAndSend={dictation.stopAndSend} />}
+  </>
+}
+
 function CanonicalRoomView({ binding: initialBinding, visible, onBack, onReplaced, paneId }: {
   binding: CanonicalGroupBinding; visible: boolean; onBack?: () => void; onReplaced?: (key: string) => void; paneId?: string
 }) {
@@ -259,6 +278,35 @@ function CanonicalRoomView({ binding: initialBinding, visible, onBack, onReplace
   const draftThread = useRef<string | undefined>(undefined)
   const composerInput = useRef<HTMLTextAreaElement>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const startRename = useRef<() => void>(null)
+  const menuAction = useValue($roomMenuAction)
+  const [pendingAction, setPendingAction] = useState<typeof menuAction>(null)
+  const [fresh, setFresh] = useState(false)
+  const roomKey = canonicalGroupKey(binding, binding.roomId)
+  useEffect(() => {
+    if (!visible) {setFresh(false)}
+    if (!visible || (menuAction && menuAction.key !== roomKey)) {
+      setPendingAction(null)
+      return
+    }
+    if (!menuAction || $roomMenuAction.get() !== menuAction) {return}
+    // The navigation timeout must not limit a successful room's gateway read.
+    $roomMenuAction.set(null)
+    setPendingAction(menuAction)
+  }, [menuAction, roomKey, visible])
+  useEffect(() => {
+    if (!visible || menuAction || !pendingAction || pendingAction.key !== roomKey) {return}
+    if (!fresh || !state?.room || busy || (pendingAction.action === 'rename' && methods === undefined)) {return}
+    setPendingAction(null)
+    const settings = pendingAction.action === 'settings'
+    if (settings ? state.context == null : !offersGroupMethod(methods, 'groups.rename')) {
+      setError(`${settings ? labels.roomSettings : labels.rename}: ${labels.statusUnavailable}`)
+    } else if (settings) {
+      setSettingsOpen(true)
+    } else {
+      startRename.current?.()
+    }
+  }, [busy, fresh, labels, menuAction, methods, pendingAction, roomKey, state, visible])
   const scroller = useStickToBottom()
   // An intent handed back for editing (nothing of it admitted): the next Send replaces it.
   const editing = useRef<string | null>(null)
@@ -401,6 +449,7 @@ function CanonicalRoomView({ binding: initialBinding, visible, onBack, onReplace
       applied.current = { epoch, log }
       changeEvents.current = snapshot.change_events === true
       setState(snapshot)
+      if (pollTimer.current) {setFresh(true)}
 
       // The stop notice tells people to use Retry or Discard on kept turns: it stays while any wait.
       if (snapshot.driver_status && !snapshot.driver_status.working && !snapshot.driver_status.counts?.stopping &&
@@ -734,6 +783,7 @@ function CanonicalRoomView({ binding: initialBinding, visible, onBack, onReplace
     void mutate(async () => {
       const { room } = await canonicalGroupRequest<{ room: CanonicalRoom }>(binding, 'groups.rename', { room_id: binding.roomId, event_id: randomUuid(), name })
       registerCanonicalGroup(binding, room)
+      refreshGatewayGroupRooms()
     })
 
   // Rejects so ConfirmDialog stays open with the error; a disbanded room no longer reads back, so leave it.
@@ -794,8 +844,20 @@ function CanonicalRoomView({ binding: initialBinding, visible, onBack, onReplace
   const roomWorking = working || !!sending.current || stopping
   const canStopRoom = !!driver && offersGroupSafetyMethod(methods, 'groups.stop')
   const roomSurface = useRef<HTMLElement>(null)
+  const dictation = useRoomComposerClaim(roomSurface, {
+    composer: composerInput,
+    draft,
+    locked: composerLocked,
+    owner: { connectionId: binding.connectionId, profile: binding.profile },
+    send,
+    setDraft,
+    target: `group-room:${canonicalGroupKey(binding, binding.roomId)}`,
+    upload: files => uploader.current?.upload(files),
+    uploads: offersGroupMethod(methods, 'groups.attachment.upload')
+  })
   useRoomEscapeStop(roomSurface, composerInput, {
     canStop: visible && canStopRoom && roomWorking && !stopping,
+    dictating: dictation.status === 'recording',
     needsYou: !!driver?.pending_actions?.length,
     onStop: () => void stop()
   })
@@ -829,7 +891,7 @@ function CanonicalRoomView({ binding: initialBinding, visible, onBack, onReplace
         canStop={canStopRoom} detailsOpen={detailsOpen} driver={driver} methods={methods} onBack={onBack}
         onChanged={() => void refreshAfterChange().catch(e => setReadError(readFailure(e)))} onDetails={toggleOverview}
         onDisband={end} onManageMembers={openMembers} onRename={rename} onReplaced={onReplaced} onStop={() => void stop()}
-        room={state ? { ...state.room, members: markRoomLead(state.room.members, state.context) } : undefined} statuses={statuses} stopping={stopping} working={roomWorking} />
+        room={state ? { ...state.room, members: markRoomLead(state.room.members, state.context) } : undefined} startRenameRef={startRename} statuses={statuses} stopping={stopping} working={roomWorking} />
       <CanonicalGroupNotices error={error} journalError={journalError} labels={labels}
         notice={notice ? labels[notice] : ''} onJournalReload={() => setJournalAttempt(value => value + 1)} onRefresh={() => void refresh().catch(e => setReadError(readFailure(e)))}
         readError={readError} unavailable={Boolean(state && !driver)} />
@@ -850,9 +912,9 @@ function CanonicalRoomView({ binding: initialBinding, visible, onBack, onReplace
           })}
           {discard && <div aria-label={labels.discardUnknown} className="mx-3 grid gap-2 rounded-xl bg-(--chrome-action-hover) px-3 py-2 text-xs" role="alertdialog">
             <p>{labels.discardWarning}</p>
-            <div className="flex gap-1.5">
-              <Button disabled={busy} onClick={() => { const exact = discard; setDiscard(null); void act(exact) }} size="sm" variant="destructive">{labels.confirmDiscard}</Button>
+            <div className="flex flex-wrap justify-end gap-1.5">
               <Button onClick={() => setDiscard(null)} size="sm" variant="text">{labels.cancel}</Button>
+              <Button disabled={busy} onClick={() => { const exact = discard; setDiscard(null); void act(exact) }} size="sm" variant="destructive">{labels.confirmDiscard}</Button>
             </div>
           </div>}
         </div>
@@ -861,8 +923,7 @@ function CanonicalRoomView({ binding: initialBinding, visible, onBack, onReplace
       {sendHint && <p aria-live="polite" className="mx-auto w-full max-w-[var(--portal-conversation-column,48rem)] px-4 pb-1 text-xs text-(--ui-text-secondary)">{sendHint}</p>}
       <div className="px-4">
       <RoomComposer
-        above={reply && <RoomReplyChip cancelLabel={labels.cancelReply} label={fill(labels.replyingTo, { name: reply.name })}
-          onCancel={() => { draftThread.current = undefined; setReply(null) }} quote={reply.quote} />}
+        above={roomComposerAbove({ dictation, labels, onCancelReply: () => { draftThread.current = undefined; setReply(null) }, reply })}
         attach={<CanonicalGroupAttachments attachments={attachments} binding={binding} disabled={composerLocked} downloads={offersGroupMethod(methods, 'groups.attachment.download')} onChange={setAttachments} onUploadingChange={setUploading} ref={uploader} uploads={offersGroupMethod(methods, 'groups.attachment.upload')} />}
         canSend={canSend}
         className="mx-auto w-full max-w-[var(--portal-conversation-column,48rem)]"
